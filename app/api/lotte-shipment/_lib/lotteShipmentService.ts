@@ -518,13 +518,31 @@ export async function registerRfidTagToLatestScan(
   try {
     await client.query("BEGIN");
 
-    const sel = await client.query(
+    // ✅ 2026-12-02 수정: 예전엔 "스캔일시가 가장 최근인 건 1개"에 무조건 붙였는데, 한 박스씩
+    //    끝까지 확인 안 하고 바코드 2개 + 태그 2개를 연달아 처리하면 먼저 스캔한 건이 기기번호를
+    //    못 받고 다음 건에 잘못 붙는 꼬임이 실제로 발생함(사용자 확인). 그래서 "기기번호가 아직
+    //    없는 건들 중 가장 오래된 것"부터 채우는 식(FIFO)으로 바꿔서, 여러 건이 밀려 있어도
+    //    순서대로 올바르게 매칭되게 한다. 단, 10분 넘게 방치된 미완료 건까지 계속 붙잡으면 그
+    //    이후 들어오는 모든 태그가 그 오래된 건에 영구히 꼬일 수 있어 10분 이내 건만 대상으로
+    //    하고, 해당하는 게 없으면 기존 방식(가장 최근 스캔 1건)으로 폴백한다.
+    let sel = await client.query(
       `SELECT 운송장번호 FROM lotte_shipment_data
        WHERE 스캔일시 IS NOT NULL
-       ORDER BY 스캔일시 DESC
+         AND (기기번호 IS NULL OR 기기번호 = '')
+         AND 스캔일시 >= NOW() - INTERVAL '10 minutes'
+       ORDER BY 스캔일시 ASC
        LIMIT 1
        FOR UPDATE`
     );
+    if (!sel.rows?.[0]) {
+      sel = await client.query(
+        `SELECT 운송장번호 FROM lotte_shipment_data
+         WHERE 스캔일시 IS NOT NULL
+         ORDER BY 스캔일시 DESC
+         LIMIT 1
+         FOR UPDATE`
+      );
+    }
     const row = sel.rows?.[0];
     if (!row) {
       await client.query("ROLLBACK");
