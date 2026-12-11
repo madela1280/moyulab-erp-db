@@ -496,7 +496,7 @@ export async function getDeviceNoForInvoice(invoiceNoRaw: string): Promise<strin
 export type RfidSendStatus = "SENT" | "ALREADY_SENT" | "AMBIGUOUS_MATCH" | "NO_MATCH";
 
 export type RfidRegisterResult =
-  | { ok: false; reason: "NO_RECENT_SCAN" }
+  | { ok: false; reason: "NO_RECENT_SCAN" | "LATEST_ALREADY_FILLED" }
   | { ok: true; invoiceNo: string; sendStatus?: RfidSendStatus };
 
 // ✅ RF88(RFID) 태그를 읽었을 때 호출 — PM84+RF88 전용 중계 앱에서 호출한다.
@@ -518,35 +518,29 @@ export async function registerRfidTagToLatestScan(
   try {
     await client.query("BEGIN");
 
-    // ✅ 2026-12-02 수정: 예전엔 "스캔일시가 가장 최근인 건 1개"에 무조건 붙였는데, 한 박스씩
-    //    끝까지 확인 안 하고 바코드 2개 + 태그 2개를 연달아 처리하면 먼저 스캔한 건이 기기번호를
-    //    못 받고 다음 건에 잘못 붙는 꼬임이 실제로 발생함(사용자 확인). 그래서 "기기번호가 아직
-    //    없는 건들 중 가장 오래된 것"부터 채우는 식(FIFO)으로 바꿔서, 여러 건이 밀려 있어도
-    //    순서대로 올바르게 매칭되게 한다. 단, 10분 넘게 방치된 미완료 건까지 계속 붙잡으면 그
-    //    이후 들어오는 모든 태그가 그 오래된 건에 영구히 꼬일 수 있어 10분 이내 건만 대상으로
-    //    하고, 해당하는 게 없으면 기존 방식(가장 최근 스캔 1건)으로 폴백한다.
-    let sel = await client.query(
-      `SELECT 운송장번호 FROM lotte_shipment_data
+    // ✅ 2026-12-02 수정 → 2026-12-11 되돌림: "기기번호 없는 것 중 가장 오래된 것"(FIFO)부터
+    //    채우는 방식을 2026-12-02에 시도했으나, 이전에 기기번호를 못 받고 방치된 송장(전송
+    //    불안정 등으로 실패한 건)이 10분 이내에 하나라도 남아있으면 그게 계속 "가장 오래된
+    //    미완료 건"이 되어 방금 스캔한 송장과 무관하게 그 오래된 건부터 가로채 가는 문제가
+    //    실제로 발생함(사용자 확인) — 평범한 "1건씩 정상 처리"까지 깨뜨림. 그래서 다시
+    //    "가장 최근 스캔 1건"으로 되돌린다. 단, 그 최근 스캔 건에 이미 기기번호가 있으면(=
+    //    아직 처리 안 된 이전 건이 있다는 뜻) 예전처럼 무작정 덮어쓰지 않고 실패 처리한다 —
+    //    엉뚱한 송장에 잘못 붙는 것보단 "매칭 안 됨"으로 남는 게 낫다.
+    const sel = await client.query(
+      `SELECT 운송장번호, 기기번호 FROM lotte_shipment_data
        WHERE 스캔일시 IS NOT NULL
-         AND (기기번호 IS NULL OR 기기번호 = '')
-         AND 스캔일시 >= NOW() - INTERVAL '10 minutes'
-       ORDER BY 스캔일시 ASC
+       ORDER BY 스캔일시 DESC
        LIMIT 1
        FOR UPDATE`
     );
-    if (!sel.rows?.[0]) {
-      sel = await client.query(
-        `SELECT 운송장번호 FROM lotte_shipment_data
-         WHERE 스캔일시 IS NOT NULL
-         ORDER BY 스캔일시 DESC
-         LIMIT 1
-         FOR UPDATE`
-      );
-    }
     const row = sel.rows?.[0];
     if (!row) {
       await client.query("ROLLBACK");
       return { ok: false, reason: "NO_RECENT_SCAN" };
+    }
+    if (normalizeString(row.기기번호)) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "LATEST_ALREADY_FILLED" };
     }
     invoiceNo = normalizeString(row.운송장번호);
 
